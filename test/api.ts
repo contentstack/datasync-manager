@@ -127,12 +127,7 @@ describe('test api - get()', () => {
     const request = {
       path: '/retry-exceeded',
     }
-    const err = new Error('Max retry limit exceeded!')
-    return get(request, 9).then((response) => {
-      expect(response).toBe({})
-    }).catch((error) => {
-      expect(error).toMatchObject(err)
-    })
+    return expect(get(request, 41)).rejects.toMatchObject({ message: 'Max retry limit exceeded!', reason: 'attempts' })
   })
 
   // test('unknown status', () => {

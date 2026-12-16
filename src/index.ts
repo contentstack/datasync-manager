@@ -186,6 +186,20 @@ export { notifications }
 
 /**
  * @public
+ * @method formatSyncItem
+ * @summary Formats one Sync API item the way the engine does before it calls the store. Stateless.
+ * @see ./util/index.ts
+ */
+export { formatSyncItem } from './util/index'
+
+/**
+ * @public
+ * @summary Errors that the Sync API calls reject with (see the README, 'Errors from the Sync API')
+ */
+export { ApiError, ApiRetryError, InvalidTokenParameterError } from './api'
+
+/**
+ * @public
  * @method start
  * @summary Starts the sync manager utility
  * @description
@@ -208,6 +222,17 @@ export const start = (config: IConfig = {}): Promise<{}> => {
       setLogger()
       configure()
 
+      // syncManager.startListenerBeforeSync (default false): the listener starts before the initial sync
+      const listenerFirst = appConfig.syncManager && appConfig.syncManager.startListenerBeforeSync === true
+      const startListener = () => {
+        listener.register(poke)
+
+        return listener.start(appConfig).then((webhookServer) => {
+          // Set up webhook listener monitoring and fallback mechanism
+          setupWebhookMonitoring(webhookServer)
+        })
+      }
+
       return assetStore.start(appConfig).then((assetInstance: IAssetStore) => {
         debug(MESSAGES.INDEX.ASSET_STORE_INIT)
         validateAssetStoreInstance(assetInstance)
@@ -219,18 +244,18 @@ export const start = (config: IConfig = {}): Promise<{}> => {
         validateContentStoreInstance(contentStoreInstance)
         appConfig = formatSyncFilters(appConfig)
 
+        if (listenerFirst) {
+          return startListener().then(() => init(contentStoreInstance, assetStoreInstance))
+        }
+
         return init(contentStoreInstance, assetStoreInstance)
       }).then(() => {
         debug(MESSAGES.INDEX.SYNC_MANAGER_INIT)
-        listener.register(poke)
         // start checking for inet 10 secs after the app has started
         pinger()
 
-        return listener.start(appConfig)
-      }).then((webhookServer) => {
-        // Set up webhook listener monitoring and fallback mechanism
-        setupWebhookMonitoring(webhookServer)
-        
+        return listenerFirst ? undefined : startListener()
+      }).then(() => {
         logger.info(MESSAGES.INDEX.SYNC_UTILITY_STARTED)
 
         return resolve('')

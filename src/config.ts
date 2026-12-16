@@ -32,9 +32,11 @@ export const config = {
     },
   },
   contentstack: {
-    MAX_RETRY_LIMIT: 6,
+    MAX_RETRY_LIMIT: 40,  // maximum number of attempts per API call (a 429 is not counted), or until the budget below ends
     TIMEOUT: 30000,  // 30 seconds - can be overridden by user config
     RETRY_DELAY_BASE: 200,  // Base delay for retry logic - can be overridden by user config
+    RETRY_DELAY_MAX: 30000,  // Cap for one wait between attempts, in milliseconds
+    RETRY_BUDGET_MINUTES: 30,  // Total time one API call may spend retrying
     actions: {
       delete: 'delete',
       publish: 'publish',
@@ -98,7 +100,13 @@ export const config = {
     },
   ],
   syncManager: {
+    // true keeps the old behaviour for locales (listed locales are removed) and for the environment rule.
+    // false makes 'locales' an allowlist and uses one environment rule. See the README.
+    backwardCompatibility: true,
     cooloff: 3000,
+    // false (default): an uncaught exception or unhandled rejection is logged and the process stays up.
+    // true: the engine stops after the current item and the process exits with code 1.
+    exitOnUncaughtError: false,
     inet: {
       dns: '8.8.8.8',
       host: 'contentstack.io',
@@ -110,7 +118,14 @@ export const config = {
       timeout: 30 * 1000,
       type: 'A',
     },
+    // What happens when an item cannot be processed. Store write attempts are repeated 'itemRetries' times,
+    // the wait before the first repeat is 'itemRetryDelay' ms and doubles each time.
+    itemRetries: 2,
+    itemRetryDelay: 500,
     limit: 100,
+    // 'record' (default): save the item to the failed items file and go on. 'halt': the saved token stops
+    // moving until the process is restarted.
+    onItemFailure: 'record',
     markdown: {
       breaks: true,
       gfm: true,
@@ -128,6 +143,8 @@ export const config = {
     },
     saveFailedItems: true,
     saveFilteredItems: true,
+    // false (default): the listener starts after the initial sync. true: it starts before it.
+    startListenerBeforeSync: false,
   },
   checkpoint: {
     enabled: false, // Set to true if you want to enable checkpoint

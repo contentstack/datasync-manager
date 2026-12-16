@@ -25,22 +25,21 @@ export const MESSAGES = {
 
   // Process management messages (process.ts)
   PROCESS: {
-    SHUTDOWN: (signal: string, duration: number) => `Received ${signal}. Shutting down the process in ${duration} ms.`,
-    UNHANDLED_ERROR: 'An unexpected error occurred. Locking the process for 10 seconds to recover.',
+    SHUTDOWN: (signal: string, duration: number) => `Received ${signal}. Stopping, waiting up to ${duration} ms for the current item.`,
+    STOP_TIMEOUT: (duration: number) => `The current item did not finish within ${duration} ms. Exiting anyway.`,
+    UNHANDLED_ERROR: 'An unexpected error occurred.',
+    UNHANDLED_EXIT: 'exitOnUncaughtError is true. Stopping the engine and exiting with code 1.',
   },
 
   // API messages (api.ts)
   API: {
     REQUEST: (method: string, path: string) => `${method.toUpperCase()}: ${path}`,
     STATUS: (code: number) => `Status: ${code}.`,
-    RATE_LIMIT: (path: string, delay: number) => `API rate limit exceeded. Retrying ${path} after a ${delay} ms delay.`,
     RETRY: (path: string, delay: number) => `Retrying ${path} after a ${delay} ms delay.`,
     REQUEST_FAILED: (options: any) => `Request failed.\n${JSON.stringify(options)}`,
     REQUEST_TIMEOUT: (path: string) => `Request timeout for ${path || 'unknown'}`,
     REQUEST_ERROR: (path: string, message: string, code: string) => 
       `Request error for ${path || 'unknown'}: ${message || 'Unknown error'} (${code || 'NO_CODE'})`,
-    SOCKET_HANGUP_RETRY: (path: string, delay: number, attempt: number, max: number) => 
-      `Socket hang up detected. Retrying ${path || 'unknown'} with ${delay} ms delay (attempt ${attempt}/${max})`,
   },
 
   // Plugin messages (plugins.ts)
@@ -56,6 +55,12 @@ export const MESSAGES = {
   // Sync core messages (core/index.ts)
   SYNC_CORE: {
     START: 'Sync core: Start invoked.',
+    SKIP_NOT_SAVED: (file: string, message: string) =>
+      `Skipped publish events could not be written to the failed items file (${file}.json): ${message}. The page fails until this is repaired.`,
+    SCHEMA_GONE_SKIPPED: (uid: string, count: number, status: any) =>
+      `Content type '${uid}' was not found (status ${status}). Skipped ${count} publish event(s) and saved them to the failed items file. Delete and unpublish events are applied.`,
+    TOKEN_REJECTED: (parameter: string) =>
+      `The Sync API does not accept the saved ${parameter || 'token'} (error 141). Syncing stopped. See the README for what to do.`,
     ENVIRONMENT: (env: string) => `Current environment: ${env}`,
     TOKEN_FOUND: 'Sync token found in the checkpoint file:',
     TOKEN_USING: 'Using sync token:',
@@ -107,6 +112,13 @@ export const MESSAGES = {
 
   // Queue messages (q.ts)
   QUEUE: {
+    FAILED_ITEM_NOT_SAVED: (message: string) =>
+      `A failed item could not be written to the failed items file (${message}). The saved token will not move past it until the process is restarted.`,
+    ITEM_RETRY: (action: string, attempt: number, max: number, message: string) =>
+      `Store ${action} failed (${message}). Retry ${attempt} of ${max}.`,
+    TOKEN_FROZEN: 'An item could not be stored. The saved token will not move past it until the process is restarted.',
+    TOKEN_HELD_BACK: () => 'A token was not saved, an earlier item failed.',
+    TOKEN_WRITE_FAILED: 'Could not write the token. It will be written again with the next page.',
     CONSTRUCTOR: 'Core \'Q\' constructor initiated.',
     CONTENT_TYPE_RECEIVED: (ctUid: string, type: string) => 
       `Received content type '${ctUid}' for '${type}'`,

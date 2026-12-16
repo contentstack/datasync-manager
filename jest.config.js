@@ -63,6 +63,9 @@ module.exports = {
   moduleFileExtensions: ['ts', 'js', 'json', 'node'],
 
   // A map from regular expressions to module names that allow to stub out resources with a single module
+  moduleNameMapper: {
+    '^marked$': '<rootDir>/test/dummy/marked-stub.js',
+  },
   // moduleNameMapper: {
   //   '(.*)$': '<rootDir>/src/types/$1'
   // },
