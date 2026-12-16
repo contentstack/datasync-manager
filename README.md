@@ -75,7 +75,7 @@ You can replace [@contentstack/datasync-content-store-filesystem](https://www.np
     <tr>
       <td>cooloff</td>
       <td>3000</td>
-      <td>Number of <code>ms</code> the app would wait before making a subsequent <code>Sync API</code> request</td>
+      <td>Wait in <code>ms</code> after a sync that a notification started, before the engine checks for notifications that arrived meanwhile. It does not space out <code>Sync API</code> requests or syncs.</td>
     </tr>
     <tr>
       <td>enableAssetReferences</td>
@@ -100,14 +100,14 @@ You can replace [@contentstack/datasync-content-store-filesystem](https://www.np
     <tr>
       <td>queue.pause_threshold</td>
       <td>
-        10000
+        7000
       </td>
       <td>The min-max internal queue size of contentstack-sync-manager. The DataSync manager would pause making <code>Sync API</code> requests once the internal queue size exceeds <code>pause_threshold</code> count.</td>
     </tr>
     <tr>
       <td>queue.resume_threshold</td>
       <td>
-        5000
+        4000
       </td>
       <td>The min-max internal queue size of contentstack-sync-manager. The DataSync manager will resume <code>Sync API</code> requests once the queue size goes below <code>resume_threshold</code> count.</td>
     </tr>
@@ -139,8 +139,25 @@ You can replace [@contentstack/datasync-content-store-filesystem](https://www.np
       <td>exitOnUncaughtError</td>
       <td>false</td>
       <td>
-        <code>false</code>: an uncaught exception or unhandled rejection is logged and the process stays up. <code>true</code>: the engine stops after the current item and the process exits with code <code>1</code> (run it under a process manager).
+        <code>false</code>: an uncaught exception or unhandled rejection is logged and the process stays up. <code>true</code>: the engine stops as it does for <code>SIGTERM</code> and the process exits with code <code>1</code> (run it under a process manager).
       </td>
+    </tr>
+    <tr>
+      <td>processTimeout</td>
+      <td>10000</td>
+      <td>Longest time in <code>ms</code> for a stop (<code>SIGTERM</code>, <code>SIGINT</code>). Waiting items are stored for the first 80% of it. See "Errors and stopping" below.</td>
+    </tr>
+    <tr>
+      <td>retryInitialSync</td>
+      <td>true</td>
+      <td>
+        <code>true</code>: when the first sync fails because the Sync API was down for longer than the retries, the engine waits and goes on from the last page it fetched, until it succeeds. <code>start()</code> stays pending meanwhile. <code>false</code>: <code>start()</code> rejects.
+      </td>
+    </tr>
+    <tr>
+      <td>initialSyncRetryDelay</td>
+      <td>60000</td>
+      <td>Wait in <code>ms</code> before the first sync is tried again.</td>
     </tr>
     <tr>
       <td>startListenerBeforeSync</td>
@@ -186,21 +203,18 @@ You can replace [@contentstack/datasync-content-store-filesystem](https://www.np
 And here's an example to get you started:
 ```js
 {
-  // exmaple to override default values
+  // example to override default values
   contentstack: {
-      apiKey: '',
-      deliveryToken: '',
-      sync_token: '',
-      MAX_RETRY_LIMIT: 5
-    }
+    apiKey: '',
+    deliveryToken: '',
+    MAX_RETRY_LIMIT: 5
   },
   syncManager: {
-      cooloff: 2000,
-      limit: 80,
-      filters: {
-        content_type_uid: ['blogs'],
-        locale: ['es-es', 'en-us']
-      }
+    cooloff: 2000,
+    limit: 80,
+    filters: {
+      content_type_uid: ['blogs'],
+      locale: ['es-es', 'en-us']
     }
   }
 }
@@ -216,7 +230,7 @@ The following environment variables can be used to customize the behavior of Con
 | `PLUGIN_PATH`| Path to the directory where plugins are loaded from.                         | Project root directory |
 | `NODE_ENV`   | Node.js environment (affects config/environment selection).                  | `development`          |
 | `SYNC_ENV`   | Overrides the environment used for sync operations. See `backwardCompatibility` for the order. | Value of `NODE_ENV`    |
-| `KILLDURATION`| Longest time (in ms) to wait for the current item when the process is stopped (overrides `syncManager.processTimeout`). | Value from config      |
+| `KILLDURATION`| Longest time (in ms) for a stop (overrides `syncManager.processTimeout`). | Value from config      |
 
 **Note:**
 - `TOKEN_PATH` is especially useful for storing token data in a custom directory (e.g., for selective re-syncing based on timestamps).
@@ -240,9 +254,12 @@ When `checkpoint.enabled` is `true`, the saved token is sent as the kind it was 
 
 ### Errors and stopping
 
-- A failed Sync API request rejects `start()` (initial sync) or the call to `poke()` (later syncs), emits a `sync-error` event on `notifications`, and releases the engine so the next notification starts a new sync.
-- On `SIGTERM` or `SIGINT` the engine stops taking new items, finishes the item it is storing, drops the items still waiting, and exits with code `0`. It waits at most `syncManager.processTimeout` ms (default 10000) for the current item. The process is not aborted.
-- An uncaught exception or an unhandled rejection is logged. By default (`exitOnUncaughtError: false`) the process stays up: these handlers see errors of your whole application, and the engine does not lock itself. If the sync gate is held while no sync is running, it is released so the next notification can sync. With `exitOnUncaughtError: true` the engine stops the same way as for `SIGTERM` and the process exits with code `1`. Run it under a process manager that starts it again. The saved token is safe.
+- A later sync that fails rejects the call to `poke()`, emits a `sync-error` event on `notifications`, and releases the engine so the next notification starts a new sync.
+- A first sync that fails emits `sync-error` too. If the retries gave up (`ApiRetryError`), the engine tries again after `initialSyncRetryDelay` ms, from the last page it fetched, until it succeeds. `start()` stays pending during that time, so watch `sync-error` or the log, not only `start()`. Any other error (for example 400, 401 or error 141) rejects `start()`: the listener does not start, so nothing wakes the engine. To exit, send the process a signal in your `catch` (`process.kill(process.pid, 'SIGTERM')`): items that are already fetched are stored first, and the exit code is `0`. `process.exit()` drops them. A host name that does not exist looks like an outage, so with a wrong `contentstack.host` `start()` stays pending: watch `sync-error`. `retryInitialSync: false` makes every failure reject.
+- The first sync goes on with the token of the last page. If the page itself was answered and only its content type call failed, a server that deletes used tokens refuses that token (error 141).
+- On `SIGTERM` or `SIGINT` the engine requests no new page, finishes the page it is fetching, stores the waiting items and exits with code `0`. The whole stop takes at most `syncManager.processTimeout` ms (default 10000): the first 80% for waiting items, the rest for the item in progress. What is left is dropped, and the saved token does not move past it. Two items in a row that fail during a stop also hold the token and end the stop early (the store is probably stopping too). If the first of the two was the last item of a page, the token may already be past it: that item is in the failed items file. If an API call waits for its next retry, the stop waits for it too, up to the 80%. The process is not aborted. Give your process manager a longer stop time than `processTimeout`.
+- **A stop is not always safe.** Up to `queue.pause_threshold` items (default 7000), plus one page, wait in memory during a large sync. Usually a restart fetches dropped items again from the saved token. Some servers delete a token once it was used. There the saved token is refused after a stop that dropped items or ended early, and after a crash or `kill -9` with items waiting (error 141, see below), and you need a full sync. To lower the risk raise `processTimeout` or lower `queue.pause_threshold` and `queue.resume_threshold`.
+- An uncaught exception or an unhandled rejection is logged. By default (`exitOnUncaughtError: false`) the process stays up: these handlers see errors of your whole application, and the engine does not lock itself. If the sync gate is held while no sync is running, it is released so the next notification can sync. With `exitOnUncaughtError: true` the engine stops the same way as for `SIGTERM` and the process exits with code `1`. Run it under a process manager that starts it again.
 
 ### Errors from the Sync API
 
@@ -270,7 +287,7 @@ A failed call rejects with one of these classes, exported from the package entry
 - `ApiRetryError` (an `ApiError`): the retries ended. `reason` is `attempts` or `budget`, `lastError` is the last failure.
 - `InvalidTokenParameterError` (an `ApiError`): status 422 with error code 141. `parameter` is `sync_token` or `pagination_token`, the one the server does not accept.
 
-All of them clear the engine's "sync in progress" state, reject `start()` or `poke()` and are emitted as `sync-error` on `notifications`.
+All of them are emitted as `sync-error` on `notifications`. They reject `poke()`. They reject `start()` too, except an `ApiRetryError` while `retryInitialSync` is `true`: then the first sync stays in progress and is tried again. In every other case the next notification can start a sync.
 
 **If the server rejects the saved token (error 141).** The engine does not start a full sync by itself: a full sync does not remove content that was deleted while the engine was not syncing, so that decision is yours. The `sync-error` event carries the error and `{ tokenParameter }`, and every later sync fails the same way until the token is replaced (the engine keeps using the same token). To recover: stop the process; decide whether you need a clean store (a full sync does not see deletes made in the gap, so clear the store if deleted content must not remain); delete the `.token` and `.checkpoint` files in `TOKEN_PATH`, and remove `sync_token` and `pagination_token` from your config; start the process again. It runs a full sync.
 

@@ -25,7 +25,7 @@ export const MESSAGES = {
 
   // Process management messages (process.ts)
   PROCESS: {
-    SHUTDOWN: (signal: string, duration: number) => `Received ${signal}. Stopping, waiting up to ${duration} ms for the current item.`,
+    SHUTDOWN: (signal: string, duration: number) => `Received ${signal}. Stopping, storing the waiting items for up to ${duration} ms.`,
     STOP_TIMEOUT: (duration: number) => `The current item did not finish within ${duration} ms. Exiting anyway.`,
     UNHANDLED_ERROR: 'An unexpected error occurred.',
     UNHANDLED_EXIT: 'exitOnUncaughtError is true. Stopping the engine and exiting with code 1.',
@@ -59,6 +59,8 @@ export const MESSAGES = {
       `Skipped publish events could not be written to the failed items file (${file}.json): ${message}. The page fails until this is repaired.`,
     SCHEMA_GONE_SKIPPED: (uid: string, count: number, status: any) =>
       `Content type '${uid}' was not found (status ${status}). Skipped ${count} publish event(s) and saved them to the failed items file. Delete and unpublish events are applied.`,
+    FIRST_SYNC_RETRY: (message: string, delay: number) =>
+      `The first sync failed (${message}). Trying again in ${delay} ms, from the last page that was fetched.`,
     TOKEN_REJECTED: (parameter: string) =>
       `The Sync API does not accept the saved ${parameter || 'token'} (error 141). Syncing stopped. See the README for what to do.`,
     ENVIRONMENT: (env: string) => `Current environment: ${env}`,

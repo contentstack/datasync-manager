@@ -40,6 +40,10 @@ export class Q extends EventEmitter {
   // true after an item failed. From then on no token is written, so a restart replays from the last
   // token that was written while every earlier item was stored.
   private tokenFrozen: boolean
+  // true while the queue is emptied for a process exit
+  private draining: boolean
+  // items that failed in a row while the queue was emptied
+  private drainFailures: number
   private stopping: boolean
   private stopWaiters: any[]
 
@@ -58,6 +62,8 @@ export class Q extends EventEmitter {
       this.iLock = false
       this.inProgress = false
       this.tokenFrozen = false
+      this.draining = false
+      this.drainFailures = 0
       this.stopping = false
       this.stopWaiters = []
       this.q = []
@@ -105,7 +111,13 @@ export class Q extends EventEmitter {
     // written to the failed items file first, and only then may the token move. If that write fails too,
     // the token is held back as in 'halt'. This runs before anything that a host can break (listeners, logger).
     try {
-      if (this.syncManager.onItemFailure === 'halt') {
+      // While the process stops, the store is often stopping too. Two failures in a row look like that: the token
+      // stays, so a restart fetches the items again (the first one only when no page ended between the two, else it
+      // is in the failed items file). One bad item is recorded like at any other time.
+      if (this.draining) {
+        this.drainFailures++
+      }
+      if (this.syncManager.onItemFailure === 'halt' || this.drainFailures > 1) {
         this.freezeToken()
       }
       try {
@@ -135,6 +147,27 @@ export class Q extends EventEmitter {
       }
     }
     this.done()
+  }
+
+  /**
+   * @description The process is about to stop. Items are still stored, until stop() is called.
+   */
+  public drain() {
+    this.draining = true
+  }
+
+  /**
+   * @description true when no item waits and none is being stored
+   */
+  public isIdle(): boolean {
+    return !this.inProgress && this.q.length === 0
+  }
+
+  /**
+   * @description true when the token is held back. Storing more items does not help a restart then.
+   */
+  public isTokenFrozen(): boolean {
+    return this.tokenFrozen
   }
 
   /**
@@ -288,7 +321,16 @@ export class Q extends EventEmitter {
    * @param {Object} data - Current processing item
    */
   private process(data) {
-    notify(data._type, data)
+    try {
+      notify(data._type, data)
+    } catch (error) {
+      // a listener of the host threw. The item must still be stored: the token moves past it.
+      try {
+        logger.error(error)
+      } catch (logError) {
+        // nothing more to do
+      }
+    }
     this.exec(data, data._type)
   }
 
@@ -366,6 +408,7 @@ export class Q extends EventEmitter {
         schema.branch = branch
       }
       await this.storeItem(action, data, schema)
+      this.drainFailures = 0
       debug(MESSAGES.QUEUE.ACTION_COMPLETE(action))
 
       debug(MESSAGES.QUEUE.CONNECTOR_CALLED)

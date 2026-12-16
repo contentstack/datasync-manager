@@ -330,7 +330,7 @@ describe('M15 (follow-up): a publish event for a removed content type does not b
 
   test('a retry error is not "gone"', async () => {
     const retry = fakeErr('ApiRetryError', { kind: 'content_type', path: '/v3/content_types/gone', status: 422, errorCode: 118 })
-    const h = await boot({ pages: gonePage, schema: schemaFor(retry) })
+    const h = await boot({ pages: gonePage, schema: schemaFor(retry), config: { syncManager: { retryInitialSync: false } } })
     await expect(h.start()).rejects.toBe(retry)
   })
 })

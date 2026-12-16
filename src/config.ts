@@ -105,7 +105,7 @@ export const config = {
     backwardCompatibility: true,
     cooloff: 3000,
     // false (default): an uncaught exception or unhandled rejection is logged and the process stays up.
-    // true: the engine stops after the current item and the process exits with code 1.
+    // true: the engine stops as it does for a signal and the process exits with code 1.
     exitOnUncaughtError: false,
     inet: {
       dns: '8.8.8.8',
@@ -118,6 +118,10 @@ export const config = {
       timeout: 30 * 1000,
       type: 'A',
     },
+    // true (default): a first sync that fails because the Sync API is down for longer than the retries is tried
+    // again 'initialSyncRetryDelay' ms after the retries gave up. false: start() rejects.
+    retryInitialSync: true,
+    initialSyncRetryDelay: 60 * 1000,
     // What happens when an item cannot be processed. Store write attempts are repeated 'itemRetries' times,
     // the wait before the first repeat is 'itemRetryDelay' ms and doubles each time.
     itemRetries: 2,
@@ -135,7 +139,7 @@ export const config = {
     },
     // max file sizes in bytes
     maxsize: 2097152,
-    // waits for 10s if the app runs into errors or a kill signal is sent
+    // longest time for a stop after a signal. The waiting items are stored for the first 80% of it.
     processTimeout: 10 * 1000,
     queue: {
       pause_threshold: 7000,

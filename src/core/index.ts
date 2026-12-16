@@ -62,6 +62,10 @@ const formattedContentType = '_content_types'
 const flag: any = {
   // number of sync calls (check, fire) that are running. Used by recover().
   active: 0,
+  // true once the process is stopping. Nothing starts a sync or fetches another page from then on.
+  closing: false,
+  // number of pages that are being fetched or queued
+  openPages: 0,
   SQ: false,
   WQ: false,
   lockdown: false,
@@ -74,6 +78,10 @@ let Q
 let fetchedToken: IToken | undefined
 
 const tokenNames = ['sync_token', 'pagination_token']
+// how often shutdown() looks whether the queue is empty, in milliseconds
+const DRAIN_CHECK = 10
+// the longest wait a Node.js timer takes, a longer one fires at once
+const MAX_TIMER = 2147483647
 
 /**
  * @description Environment for the Sync API calls.
@@ -127,9 +135,8 @@ export const init = (contentStore, assetStore) => {
   return new Promise((resolve, reject) => {
     try {
       Contentstack = config.contentstack
-      const request = buildInitialRequest()
 
-      return fire(request)
+      return firstSync()
         .then(() => {
           // notifications that came in during the initial sync (listener started first)
           if (flag.WQ && !flag.lockdown) {
@@ -139,7 +146,13 @@ export const init = (contentStore, assetStore) => {
           return resolve('')
         })
         .catch((error) => {
-          reportSyncError(error)
+          if (flag.closing) {
+            // The process stops and the queue is being stored. A host that exits when start() rejects would cut
+            // that short, so start() stays pending until the exit.
+            debug(MESSAGES.SYNC_CORE.CHECK_FAILED, error)
+
+            return
+          }
 
           return reject(error)
         })
@@ -147,6 +160,56 @@ export const init = (contentStore, assetStore) => {
       return reject(error)
     }
   })
+}
+
+/**
+ * @description Runs the first sync of this process. When the API calls gave up on a lasting outage
+ * (ApiRetryError), it waits and goes on from the newest page it has fetched, until it succeeds: the listener is
+ * not running yet, so nothing else would wake the engine. Any other error is final.
+ * 'syncManager.retryInitialSync: false' makes every error final.
+ */
+const firstSync = async () => {
+  const { initialSyncRetryDelay, retryInitialSync } = config.syncManager
+  const delay = Number.isFinite(initialSyncRetryDelay) && initialSyncRetryDelay >= 0
+    ? Math.min(initialSyncRetryDelay, MAX_TIMER) : 60000
+  let request = buildInitialRequest()
+  // Hold the sync gate while waiting too: a notification must not start a second sync. It runs after this one.
+  flag.active++
+  try {
+    for (;;) {
+      try {
+        return await fire(request, true)
+      } catch (error) {
+        const final = retryInitialSync === false || !error || error.name !== 'ApiRetryError'
+        if (final) {
+          // before the report: a 'sync-error' listener may call poke()
+          flag.SQ = false
+        }
+        reportSyncError(error)
+        if (final) {
+          throw error
+        }
+        logger.error(MESSAGES.SYNC_CORE.FIRST_SYNC_RETRY(error.message, delay))
+        await new Promise((resolve) => setTimeout(resolve, delay))
+        if (flag.closing) {
+          throw error
+        }
+        request = fetchedToken ? tokenRequest(fetchedToken, resolveEnvironment(true)) : buildInitialRequest()
+      }
+    }
+  } finally {
+    flag.active--
+  }
+}
+
+const tokenRequest = (token: IToken, environment: string): any => {
+  return {
+    qs: {
+      environment,
+      limit: config.syncManager.limit,
+      [token.name]: token.token,
+    },
+  }
 }
 
 /**
@@ -269,7 +332,7 @@ export const poke = async () => {
 const check = async () => {
   try {
     debug(MESSAGES.SYNC_CORE.CHECK_CALLED(flag.SQ, flag.WQ))
-    if (!flag.SQ && flag.WQ) {
+    if (!flag.SQ && flag.WQ && !flag.closing) {
       flag.WQ = false
       flag.SQ = true
       flag.active++
@@ -313,13 +376,7 @@ const sync = async () => {
       // no token at all: the first request never succeeded. Repeat it, do not send a request without a token.
       request = buildInitialRequest()
     } else {
-      request = {
-        qs: {
-          environment: resolveEnvironment(false),
-          limit: config.syncManager.limit,
-          [token.name]: token.token,
-        },
-      }
+      request = tokenRequest(token, resolveEnvironment(false))
     }
     return await fire(request)
   } catch (error) {
@@ -341,9 +398,13 @@ export const lock = () => {
  */
 export const unlock = (refire?: boolean) => {
   debug(MESSAGES.SYNC_CORE.SYNC_UNLOCKED, refire)
+  if (flag.closing) {
+    // the queue is being emptied for a process exit, do not fetch more
+    return
+  }
   flag.lockdown = false
   // Callers do not wait for the result, so a failure must not escape as an unhandled rejection.
-  // check() and the cached request report the failure themselves.
+  // check() reports the failure itself.
   const swallow = (error) => {
     debug(MESSAGES.SYNC_CORE.CHECK_FAILED, error)
   }
@@ -353,10 +414,8 @@ export const unlock = (refire?: boolean) => {
       const cached = flag.requestCache
       // clear it first, a later unlock() must not replay a request that was already replayed
       flag.requestCache = undefined
-      fire(cached.params)
-        .then(cached.resolve)
-        .catch(cached.reject)
-        .catch(swallow)
+      // the sync that waits in postProcess() goes on with the next page
+      cached.resolve(cached.params)
 
       return
     }
@@ -365,36 +424,52 @@ export const unlock = (refire?: boolean) => {
 }
 
 /**
- * @description Stops the engine for a process exit. No new sync starts, the item that is being stored is
- * finished, items that wait in the queue are dropped. Tokens are written only for stored work, so nothing
- * else has to be flushed.
+ * @description Stops the engine for a process exit. No new sync and no new page starts. For at most 'drainTime'
+ * ms the page that is being fetched is finished and the queue is stored, so that the saved token is the newest
+ * one: some servers delete a token once it is used, and then an older saved token forces a full sync. After that
+ * time, or when two items fail in a row, the rest of the queue is dropped and the item that is being stored is finished.
+ * Tokens are written only for stored work, so a restart fetches dropped items again.
  */
-export const shutdown = async () => {
+export const shutdown = async (drainTime = 0) => {
+  flag.closing = true
   lock()
-  if (Q) {
-    await Q.stop()
+  if (!Q) {
+    return
   }
+  const end = Date.now() + drainTime
+  Q.drain()
+  while (Date.now() < end && !Q.isTokenFrozen() && (flag.openPages > 0 || !Q.isIdle())) {
+    await new Promise((resolve) => setTimeout(resolve, DRAIN_CHECK))
+  }
+  await Q.stop()
 }
 
 /**
  * @description Fires a request to the Sync API and processes the response page by page.
  * The sync gate (flag.SQ) is released on every failure, here, in one place.
+ * This is a loop on purpose. When each page was fetched inside the promise of the page before it, every page
+ * stayed in memory until the whole sync had ended.
  * @param {Object} req - Contentstack sync API request object
+ * @param {Boolean} keepGate - true: the caller releases the gate after a failure
  */
-const fire = (req: IApiRequest) => {
+const fire = async (req: IApiRequest, keepGate = false) => {
   flag.SQ = true
   flag.active++
+  try {
+    let next: any = req
+    while (next) {
+      next = await fireRequest(next)
+    }
 
-  return fireRequest(req).then((value) => {
+    return ''
+  } catch (error) {
+    if (!keepGate) {
+      flag.SQ = false
+    }
+    throw error
+  } finally {
     flag.active--
-
-    return value
-  }, (error) => {
-    flag.active--
-    flag.SQ = false
-
-    return Promise.reject(error)
-  })
+  }
 }
 
 /**
@@ -409,15 +484,31 @@ export const recover = () => {
   }
 }
 
+/**
+ * @description The page is in the queue or has failed. Counts once per page: shutdown() waits for this number.
+ */
+const closePage = (page: { open: boolean }) => {
+  if (page.open) {
+    page.open = false
+    flag.openPages--
+  }
+}
+
+/**
+ * @description Fetches one page and queues its items. Resolves with the request of the next page, or with ''
+ * when this was the last one.
+ */
 const fireRequest = (req: IApiRequest) => {
   debug(MESSAGES.SYNC_CORE.FIRE_CALLED(req))
   // Set when this page fails. A schema answer that arrives later (the calls run two at a time) must not
   // queue its entries: the page is fetched again, and newer pages may already be stored.
-  const page = { dead: false }
+  const page = { dead: false, open: true }
+  flag.openPages++
 
   return new Promise((resolve, rejectPage) => {
     const reject = (error) => {
       page.dead = true
+      closePage(page)
 
       return rejectPage(error)
     }
@@ -432,7 +523,7 @@ const fireRequest = (req: IApiRequest) => {
       if (syncResponse.items.length) {
         return filterItems(syncResponse, config).then(() => {
           if (syncResponse.items.length === 0) {
-            return postProcess(req, syncResponse)
+            return postProcess(req, syncResponse, page)
               .then(resolve)
               .catch(reject)
           }
@@ -525,7 +616,7 @@ const fireRequest = (req: IApiRequest) => {
               })
             })
           }, 2).then(() => {
-            return postProcess(req, syncResponse)
+            return postProcess(req, syncResponse, page)
               .then(resolve)
               .catch(reject)
           }).catch((error) => {
@@ -539,7 +630,7 @@ const fireRequest = (req: IApiRequest) => {
         })
       }
 
-      return postProcess(req, syncResponse)
+      return postProcess(req, syncResponse, page)
         .then(resolve)
         .catch(reject)
     }).catch((error) => {
@@ -551,11 +642,12 @@ const fireRequest = (req: IApiRequest) => {
 }
 
 /**
- * @description Process data once 'sync' data has been fetched
+ * @description Process data once 'sync' data has been fetched. Every item of the page is in the queue by now.
  * @param {Object} req - Sync API request object
  * @param {Object} resp - Sync API response object
+ * @param {Object} page - State of this page in fireRequest()
  */
-const postProcess = (req, resp) => {
+const postProcess = (req, resp, page) => {
 
   return new Promise((resolve, reject) => {
     let name
@@ -581,6 +673,7 @@ const postProcess = (req, resp) => {
     } catch (error) {
       return reject(error)
     }
+    closePage(page)
 
     if (flag.lockdown) {
       logger.log(MESSAGES.SYNC_CORE.CHECKPOINT_LOCKDOWN)
@@ -599,9 +692,8 @@ const postProcess = (req, resp) => {
     }
 
     debug(MESSAGES.SYNC_CORE.REFIRE_CALLED(req))
-    return fire(req)
-      .then(resolve)
-      .catch(reject);
+
+    return resolve(req)
   })
 }
 

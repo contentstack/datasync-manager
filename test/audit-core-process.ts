@@ -25,7 +25,7 @@ afterEach(() => {
 const registered = (event) => process.listeners(event as any).filter((l) => before[event].indexOf(l) === -1)
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 
-test('SIGTERM: the current item is finished, queued items are dropped, exit code 0, no abort', async () => {
+test('SIGTERM: the current item and the queued items are stored, exit code 0, no abort', async () => {
   const gate = deferred()
   const pages = { init: { items: [entry('blog', 'e1'), entry('blog', 'e2')], sync_token: 'S1' } }
   const h = await boot({ pages, config: { syncManager: { processTimeout: 300 } },
@@ -38,9 +38,9 @@ test('SIGTERM: the current item is finished, queued items are dropped, exit code
   await wait(400)
   expect(abort).not.toHaveBeenCalled()
   expect(exit).toHaveBeenCalledWith(0)
-  expect(h.calls.publish.length).toBe(1)
-  // the page is not stored completely, so the token must not move
-  expect(h.token()).toBeUndefined()
+  expect(h.calls.publish.map((d) => d.uid)).toEqual(['e1', 'e2'])
+  // the page is stored completely, so the token moves
+  expect(h.token()).toMatchObject({ name: 'sync_token', token: 'S1' })
 })
 
 test('SIGTERM: an item that never finishes does not block the exit for longer than processTimeout', async () => {
