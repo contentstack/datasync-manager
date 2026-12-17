@@ -15,6 +15,7 @@ import {
 } from 'lodash'
 import marked from 'marked'
 import {
+  dirname,
   isAbsolute,
   join,
   resolve,
@@ -40,6 +41,7 @@ import {
   validateItemStructure,
 } from './validations'
 
+import { config as defaultConfig } from '../config'
 import { sanitizePath } from './../plugins/helper';
 
 const debug = Debug('util:index')
@@ -58,6 +60,16 @@ const assetType = 'sys_assets'
  */
 export const filterItems = async (response, config) => {
   const locales = map(config.locales, 'code')
+  // backwardCompatibility true (default): 'locales' lists the locales to remove.
+  // false: 'locales' is an allowlist, an empty list means all locales.
+  const compat = !(config.syncManager && config.syncManager.backwardCompatibility === false)
+  const isFiltered = (locale) => {
+    if (compat) {
+      return locales.indexOf(locale) !== -1
+    }
+
+    return locales.length !== 0 && locales.indexOf(locale) === -1
+  }
   const filteredObjects = remove(response.items, (item) => {
     // validate item structure. If the structure is not as expected, filter it out
     if (!(validateItemStructure(item))) {
@@ -70,10 +82,10 @@ export const filterItems = async (response, config) => {
     }
     // for published items
     if ((item as any).data.publish_details) {
-      return locales.indexOf((item as any).data.publish_details.locale) !== -1
+      return isFiltered((item as any).data.publish_details.locale)
       // for unpublished items || deleted items
     } else if ((item as any).data.locale) {
-      return locales.indexOf((item as any).data.locale) !== -1
+      return isFiltered((item as any).data.locale)
     }
 
     return false
@@ -145,8 +157,8 @@ export const groupItems = (items) => {
  * @param {Array} items - SYNC API's items
  * @param {Object} config - Application config
  */
-export const formatItems = (items, config) => {
-  const time = new Date().toISOString()
+export const formatItems = (items, config, syncedAt?: string) => {
+  const time = syncedAt || new Date().toISOString()
   for (let i = 0, j = items.length; i < j; i++) {
     switch (items[i].type) {
       case 'asset_published':
@@ -213,6 +225,8 @@ export const formatItems = (items, config) => {
 }
 
 /**
+ * Not called by the engine any more: it queues a checkpoint marker item after every page instead (see
+ * 'postProcess' in core/index.ts). Kept, and fixed, for programs that use it.
  * @description Add's checkpoint data on the last item found on the 'SYNC API items' collection
  * @param {Object} groupedItems - Grouped items { groupItems(items) - see above } referred by their content type
  * @param {Object} syncResponse - SYNC API's response
@@ -221,39 +235,28 @@ export const markCheckpoint = (groupedItems, syncResponse) => {
   const tokenName = (syncResponse.pagination_token) ? 'pagination_token' : 'sync_token'
   const tokenValue = syncResponse[tokenName]
   const contentTypeUids = Object.keys(groupedItems)
-  if (contentTypeUids.length === 1 && contentTypeUids[0] === '_assets') {
-    debug(MESSAGES.UTIL.ONLY_ASSETS(contentTypeUids[0]))
-    const items = groupedItems[contentTypeUids[0]]
-    // find the last item, add checkpoint to it
-    items[items.length - 1]._checkpoint = {
-      name: tokenName,
-      token: tokenValue,
-    }
-  } else if (contentTypeUids.length === 1 && contentTypeUids[0] === '_content_types') {
-    debug(MESSAGES.UTIL.ONLY_CT_EVENTS(contentTypeUids[0]))
-    const items = groupedItems[contentTypeUids[0]]
-    // find the last item, add checkpoint to it
-    items[items.length - 1]._checkpoint = {
-      name: tokenName,
-      token: tokenValue,
-    }
-  } else if (contentTypeUids.length === 2 && (contentTypeUids.indexOf('_assets') !== -1 && contentTypeUids.indexOf(
-      '_content_types'))) {
-    debug(MESSAGES.UTIL.ASSETS_AND_CT(contentTypeUids[1]))
-    const items = groupedItems[contentTypeUids[1]]
-    // find the last item, add checkpoint to it
-    items[items.length - 1]._checkpoint = {
-      name: tokenName,
-      token: tokenValue,
-    }
+  if (contentTypeUids.length === 0) {
+    return groupedItems
+  }
+  // The engine queues assets first, then content types, then entries. The marker goes on the group that is
+  // queued last, so that the marked item is not reached before the others.
+  const others = contentTypeUids.filter((uid) => uid !== '_assets' && uid !== '_content_types')
+  let target
+  if (others.length) {
+    target = others[others.length - 1]
+    debug(MESSAGES.UTIL.MIXED_CT(target))
+  } else if (contentTypeUids.indexOf('_content_types') !== -1) {
+    target = '_content_types'
+    debug(MESSAGES.UTIL.ONLY_CT_EVENTS(target))
   } else {
-    const lastContentTypeUid = contentTypeUids[contentTypeUids.length - 1]
-    debug(MESSAGES.UTIL.MIXED_CT(lastContentTypeUid))
-    const entries = groupedItems[lastContentTypeUid]
-    entries[entries.length - 1]._checkpoint = {
-      name: tokenName,
-      token: tokenValue,
-    }
+    target = '_assets'
+    debug(MESSAGES.UTIL.ONLY_ASSETS(target))
+  }
+  const items = groupedItems[target]
+  // find the last item, add checkpoint to it
+  items[items.length - 1]._checkpoint = {
+    name: tokenName,
+    token: tokenValue,
   }
 
   return groupedItems
@@ -284,7 +287,8 @@ export const getFile = (file, rotate) => {
         }
       })
     } else {
-      mkdirpSync(config.paths.unprocessibleDir)
+      // the folder of the file itself (the failed and filtered files may not live in 'unprocessibleDir')
+      mkdirpSync(dirname(file))
 
       return resolve(file)
     }
@@ -453,9 +457,9 @@ export const normalizePluginPath = (config, plugin, isInternal) => {
   return pluginPath
 }
 
-export const filterUnwantedKeys = (action, data) => {
+export const filterUnwantedKeys = (action, data, unwanted?) => {
   if (action === 'publish') {
-    const contentStore = getConfig().contentStore
+    const contentStore = unwanted ? { unwanted } : getConfig().contentStore
     switch (data._content_type_uid) {
       case '_assets':
         data = filterKeys(data, contentStore.unwanted.asset)
@@ -498,4 +502,41 @@ export const getSchema = (action, data) => {
   }
 
   return { schema }
+}
+
+/**
+ * @public
+ * @description Stateless formatting of one Sync API item, the way the engine does it before it calls the store.
+ * It reads no module state and does not change its input. Use it to format items fetched by another program.
+ * @param {Object} item - One item of the Sync API's 'items' array
+ * @param {Object} options - Optional. 'contentType': the content type schema (needed to build the schema of
+ * an entry publish), 'syncedAt': ISO timestamp for '_synced_at', 'actions': names of the actions,
+ * 'unwanted': keys removed before the store call, 'branch': branch name added to data and schema
+ * @returns {Object} { action, data, schema }. 'data' is the input of store[action](), 'schema' is the input of
+ * store.updateContentType() and is undefined for assets and for events other than publish.
+ */
+export const formatSyncItem = (item, options: any = {}) => {
+  const actions = options.actions || defaultConfig.contentstack.actions
+  const unwanted = options.unwanted || defaultConfig.contentStore.unwanted
+  const formatted = formatItems([cloneDeep(item)], { contentstack: { actions } }, options.syncedAt)[0]
+  const action = formatted._type
+  if (options.contentType && action === actions.publish && formatted._content_type_uid !== formattedAssetType) {
+    formatted._content_type = cloneDeep(options.contentType)
+  }
+  if (options.branch) {
+    formatted.branch = options.branch
+  }
+  let schema
+  if (action === actions.publish && formatted._content_type_uid !== formattedAssetType && formatted._content_type) {
+    schema = getSchema(action, formatted).schema
+  }
+  const data = filterUnwantedKeys(action, formatted, unwanted)
+  if (schema !== undefined) {
+    schema = filterUnwantedKeys(action, schema, unwanted)
+    if (options.branch) {
+      schema.branch = options.branch
+    }
+  }
+
+  return { action, data, schema }
 }

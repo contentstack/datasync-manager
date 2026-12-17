@@ -1,5 +1,4 @@
 const { cloneDeep } = require('lodash')
-const { getConfig } = require('../index')
 
 
 const fieldType = {
@@ -184,6 +183,9 @@ const checkReferences = (schema, key) => {
 }
 
 exports.buildAssetObject = (asset, locale, entry_uid, content_type_uid) => {
+  // Loaded when used. A top level require of '../index' is circular: the package entry loads the engine,
+  // the engine loads this file, and this file would then see an unfinished '../index' (getConfig undefined).
+  const { getConfig } = require('../index')
   const { contentstack } = getConfig()
   // add locale key to inside of asset
   asset.locale = locale

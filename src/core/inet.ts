@@ -69,7 +69,10 @@ export const checkNetConnectivity = () => {
         emitter.emit('disconnected', currentTimeout += sm.inet.retryIncrement)
       })
     } else if (disconnected) {
-      poke()
+      // poke() rejects when the resumed sync fails. Nothing waits for it here, so log it and go on.
+      poke().catch((error) => {
+        debug('poke after reconnect failed:', error)
+      })
     }
     disconnected = false
 
@@ -80,12 +83,23 @@ export const checkNetConnectivity = () => {
   })
 }
 
-export const netConnectivityIssues = (error) => {
+export const netConnectivityIssues = (error, depth = 0): boolean => {
   // Include socket hang up and connection reset errors as network connectivity issues
   const networkErrorCodes = ['ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE', 'EHOSTUNREACH']
-  
-  if (networkErrorCodes.includes(error.code) || error.message?.includes('socket hang up')) {
+
+  // any value can be a rejection: undefined, null, a string, a number, an object without fields
+  if (error === undefined || error === null || typeof error !== 'object' || depth > 5) {
+    return false
+  }
+  if (networkErrorCodes.includes(error.code)) {
     return true
+  }
+  if (typeof error.message === 'string' && error.message.includes('socket hang up')) {
+    return true
+  }
+  // the api retry policy wraps the last network error when it gives up
+  if (error.lastError && error.lastError !== error) {
+    return netConnectivityIssues(error.lastError, depth + 1)
   }
 
   return false
